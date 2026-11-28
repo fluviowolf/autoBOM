@@ -1,4 +1,3 @@
-import csv
 import io
 import os
 import re
@@ -7,39 +6,46 @@ import xml.etree.ElementTree as ET
 import zipfile
 from tkinter import filedialog
 
+from openpyxl import Workbook
 
-# Map XML paths to CSV column names. Add or edit entries here; paths not
-# listed keep their XML path as the column name. Attributes use .@name.
-# For example: 'implant.name': 'Implant Name',
-#              'implant.name.@len': 'Implant Name Length',
+
+# Map XML paths to (sheet, column). A None sheet shares a column across
+# sheets; a None column suppresses it. Wildcards define defaults for a group;
+# '*' as the column retains the XML path. Attributes use .@name.
 XML_TO_CSV_COLUMNS = {
 	'source'                            :       None,
 	'object'                            :       None,
-    'object_name'                       :       'Tooth Number',
-	'implant.*'                         :       None,
-	'implant.MANUFACTURER_NAME'         :       'Implant OEM',
-	'implant.MODEL_NAME'                :       'Implant Model',
-	'implant.IMPLANT_ORIGINAL_NAME'     :       'Implant Name',
-	'implant.IMPLANT_SELLING_CODE'      :       'Implant SKU/PN/REF',
-	'abutment.*'                        :       None,
-	'abutment.MANUFACTURER_NAME'        :       'Abutment OEM',
-	'abutment.MODEL_NAME'               :       'Abutment Model',
-	'abutment.NAME'                     :       'Abutment Name',
-	'abutment.ABUTMENT_SELLING_CODE'    :       'Abutment SKU/PN/REF',
-	'sleeve_info.*'                     :       None,
-	'sleeve_info.SLEEVE_MANUFACTURER'   :       'Sleeve OEM',
-	'sleeve_info.SLEEVE_MODEL'          :       'Sleeve Model',
-	'sleeve_info.SLEEVE_SELLING_CODE'   :       'Sleeve SKU/PN/REF',
+	'object_name'                       :       (None, 'Position'),
+	'implant.*'                         :       ('IMPLANTS', None),
+	'implant.MANUFACTURER_NAME'         :       ('IMPLANTS', 'Implant OEM'),
+	'implant.MODEL_NAME'                :       ('IMPLANTS', 'Implant Model'),
+	'implant.IMPLANT_ORIGINAL_NAME'     :       ('IMPLANTS', 'Implant Name'),
+	'implant.IMPLANT_SELLING_CODE'      :       ('IMPLANTS', 'Implant SKU/PN/REF'),
+	'abutment.*'                        :       ('ABUTMENTS', None),
+	'abutment.MANUFACTURER_NAME'        :       ('ABUTMENTS', 'Abutment OEM'),
+	'abutment.MODEL_NAME'               :       ('ABUTMENTS', 'Abutment Model'),
+	'abutment.NAME'                     :       ('ABUTMENTS', 'Abutment Name'),
+	'abutment.ABUTMENT_SELLING_CODE'    :       ('ABUTMENTS', 'Abutment SKU/PN/REF'),
+	'sleeve_info.*'                     :       ('SLEEVES', None),
+	'sleeve_info.SLEELE_MANUFACTURER'   :       ('SLEEVES', 'Sleeve OEM'),
+	'sleeve_info.SLEEVE_MANUFACTURER'   :       ('SLEEVES', 'Sleeve OEM'),
+	'sleeve_info.SLEEVE_MODEL'          :       ('SLEEVES', 'Sleeve Model'),
+	'sleeve_info.SLEEVE_SELLING_CODE'   :       ('SLEEVES', 'Sleeve SKU/PN/REF'),
+	'pin.*'                             :       ('PINS', None),
+	'pin.MANUFACTURER_NAME'             :       ('PINS', 'Pin OEM'),
+	'pin.MODEL_NAME'                    :       ('PINS', 'Pin Model'),
 }
 
 
 def csv_column_name(key):
-	"""Resolve a key to its CSV column, suppressing non-model implant properties."""
+	"""Resolve a key to its configured (sheet, column), if any."""
 	if key in XML_TO_CSV_COLUMNS:
 		return XML_TO_CSV_COLUMNS[key]
-	if key.startswith(('implant.', 'abutment.', 'sleeve_info.')):
-		return None
-	return key
+	group = key.partition('.')[0]
+	setting = XML_TO_CSV_COLUMNS.get(f'{group}.*')
+	if setting and setting[1] == '*' and '.@' not in key:
+		return setting[0], key
+	return setting
 
 
 def local_name(tag):
@@ -80,7 +86,7 @@ def parse_length_prefixed_mobile(data):
 			if name.lower() == 'filestream':
 				skipped_streams += 1
 			elif name.lower() == 'object_name' or any(
-				element.tag.lower() in ('implant', 'abutment', 'sleeve_info')
+				element.tag.lower() in ('implant', 'abutment', 'sleeve_info', 'pin', 'pin_info', 'pins')
 				for element in stack
 			):
 				value = data[match.end():end]
@@ -97,7 +103,7 @@ def parse_length_prefixed_mobile(data):
 
 
 def extract_mobile(data, location, rows):
-	"""Extract one CSV row per object from a .mobile document."""
+	"""Extract one row per object from a .mobile document."""
 	try:
 		try:
 			root = ET.fromstring(data)
@@ -143,7 +149,7 @@ def extract_mobile(data, location, rows):
 		}
 		for child in obj.iter():
 			name = local_name(child.tag)
-			if name.lower() in ('implant', 'abutment', 'sleeve_info'):
+			if name.lower() in ('implant', 'abutment', 'sleeve_info', 'pin', 'pin_info', 'pins'):
 				collect(child, name.lower(), row)
 		rows.append(row)
 
@@ -206,26 +212,37 @@ def main():
 			print('No object rows extracted; check any errors reported above.')
 		else:
 			directory_name = os.path.basename(os.path.normpath(directory))
-			output = os.path.join(directory, f'{directory_name}_BOM.csv')
-			columns = list(dict.fromkeys(
-				csv_column_name(key)
-				for row in rows
-				for key in row
-				if csv_column_name(key) is not None
+			output = os.path.join(directory, f'{directory_name}_BOM.xlsx')
+			workbook = Workbook()
+			workbook.remove(workbook.active)
+			sheets = list(dict.fromkeys(
+				setting[0] for setting in XML_TO_CSV_COLUMNS.values()
+				if setting is not None and setting[0] is not None
 			))
-			csv_rows = [
-				{
-					csv_column_name(key): value
-					for key, value in row.items()
-					if csv_column_name(key) is not None
-				}
-				for row in rows
-			]
+			for sheet in sheets:
+				worksheet = workbook.create_sheet(sheet)
+				columns = list(dict.fromkeys(
+					setting[1]
+					for row in rows
+					for key in row
+					for setting in [csv_column_name(key)]
+					if setting is not None and setting[1] is not None
+					and setting[0] in (None, sheet)
+				))
+				worksheet.append(columns)
+				for row in rows:
+					values = {}
+					has_sheet_data = False
+					for key, value in row.items():
+						setting = csv_column_name(key)
+						if setting is not None and setting[1] is not None and setting[0] in (None, sheet):
+							values[setting[1]] = value
+							if setting[0] == sheet and value:
+								has_sheet_data = True
+					if has_sheet_data:
+						worksheet.append([values.get(column, '') for column in columns])
 			try:
-				with open(output, 'w', newline='', encoding='utf-8-sig') as csv_file:
-					writer = csv.DictWriter(csv_file, fieldnames=columns)
-					writer.writeheader()
-					writer.writerows(csv_rows)
+				workbook.save(output)
 				print(f"Saved: {output}")
 			except OSError as error:
 				print(f"Could not write {output}: {error}")
